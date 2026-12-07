@@ -836,6 +836,53 @@ async function main(): Promise<void> {
     window.once('closed', () => { resolve() })
   })
 
+  /**
+   * Forwarding guard for the owned Host.
+   *
+   * A Host that exits is reported through `DesktopBackendController`, but one that stays
+   * alive while refusing connections keeps `backend.state` at `ready`. Every forwarded
+   * request would then connect, fail, and be retried by its caller; that loop saturates
+   * the main thread, which also dispatches the window's events, and grows the process by
+   * gigabytes until the window has to be force-quit.
+   *
+   * Pause forwarding after a few consecutive failures and let a single probe decide when
+   * to resume. Streamed responses are unaffected: only failed requests are counted.
+   */
+  const HOST_FAILURE_LIMIT = 3
+  const HOST_RETRY_AFTER_MS = 1_000
+  let hostFailures = 0
+  let hostSuspendedUntil = 0
+  let hostProbing = false
+  const hostUnavailable = (): Response => new Response(null, {
+    status: 503, headers: { 'retry-after': '1' },
+  })
+  /** @param request - Application-origin request. @param host - Owned Host URL. @param cookie - Host credential. @returns Host response, or a retryable 503 while the Host is failing. */
+  const forwardToHost = async (request: Request, host: string, cookie: string): Promise<Response> => {
+    if (hostSuspendedUntil !== 0) {
+      if (Date.now() < hostSuspendedUntil) return hostUnavailable()
+      // Half-open: one probe decides whether the Host is taking requests again.
+      if (hostProbing) return hostUnavailable()
+    }
+    hostProbing = true
+    try {
+      const response = await forwardWebRequest(request, host, cookie)
+      hostFailures = 0
+      hostSuspendedUntil = 0
+      return response
+    } catch (error) {
+      hostFailures += 1
+      if (hostFailures >= HOST_FAILURE_LIMIT) {
+        hostFailures = 0
+        hostSuspendedUntil = Date.now() + HOST_RETRY_AFTER_MS
+        // One line per episode: logging every failed request is itself a cost.
+        console.warn('desktop: Host is not accepting requests; pausing forwarding', error)
+      }
+      return hostUnavailable()
+    } finally {
+      hostProbing = false
+    }
+  }
+
   protocol.handle(SCHEME, (request) => {
     const url = new URL(request.url)
     // Shell-owned documents live in the application bundle and never pass through the Host.
@@ -849,7 +896,7 @@ async function main(): Promise<void> {
       if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) {
         return Promise.resolve(new Response(null, { status: 503 }))
       }
-      return forwardWebRequest(request, hostUrl, hostCookie)
+      return forwardToHost(request, hostUrl, hostCookie)
     }
     return Promise.resolve(new Response(null, { status: 404 }))
   })
